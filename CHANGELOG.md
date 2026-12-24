@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.5.0
+
+The stable release of 0.5.0, and `latest` on npm (`npm install poker-flopsolve`): node locking,
+below, with everything the seven betas brought since 0.4.1. Their sections follow this one, and
+nothing of theirs is left behind a `beta` tag: the presets, Lite (`solveLite`, `openLite`,
+`resolve`), ranges and betting changed on a live run (`setRange`, `edit`, `preview`), range and
+street compression, engine threads that share out boards, 16-bit and compact storage on the
+WebAssembly engine, and EV as a percentage of the pot. Coming from 0.4.1, the one breaking
+change is that last one (0.5.0-beta.1, below).
+
+### Node locking
+
+- `locks` on `solve` and `createRun`, and `run.lock`, `run.unlock` and `run.locks` on a live run:
+  a decision is held to a strategy and the rest of the tree is solved around it. A lock names a
+  node by index or by its line (`'check bet 30'`), a board by its cards where the decision
+  follows a deal (or every board), and a mix for every hand, for the hands of a range
+  (`{ 'AA,KK': [0, 1] }`), or a `StrategyView` changed and given back.
+- A locked hand plays its mix exactly: the lock is kept beside the storage, so it holds at 32-bit,
+  16-bit and compact precision, on the WebAssembly and JavaScript engines, on any number of
+  threads, with chance sampling, runout buckets, street compression and mirrored runouts.
+- Exploitability, `targetPercent` and `settle` are the locked game's: a best response cannot move
+  a locked hand, so a locked solve reaches zero as any other does. `trueExploitabilityPercent()`
+  carries the locks into the full game.
+- On a live run a lock is set in 0.2–0.6 ms and solved around from the regrets the run had. On
+  the bench turn that took 40 iterations to 0.3% of pot where a new solve took 70, and on the
+  flop 20 to 0.5% where a new one took 45 (4.0 s against 8.2 on 4 threads); lifting the lock
+  came back in 40 and 25. A locked hand gathers no regret while it is held, which is what makes
+  lifting quick: gathered against the lock, the same unlock on the bench river was still at
+  0.58% of pot after 300 iterations.
+- Locks stay through `setRange`, on a run that grows too, and through `edit` wherever the
+  decision still stands by its line with the same actions.
+- In Lite: `solveLite(spot, { locks })`, `session.lock` and `session.unlock` on an `openLite`
+  session, which settle the blueprint again, and `locks` on `lite.resolve` and `resolveSubgame`
+  for the decisions of a street solved again. On Ts 9s 4h on 4 threads a lock set on a session
+  settled in 20–28 s where a new `solveLite` with the lock took 32–34, and lifting one in 23 s
+  against 31.
+- Refused, with the reason: a decision whose strategy histories share (`shareHistories`; keep its
+  line, or lock it in `resolve`), a lock that tells mirrored hands apart (define the spot with
+  `isomorphism: false`), and an `analysisOnly` run.
+
 ## 0.5.0-beta.6
 
 The seventh beta of 0.5.0 (`npm install poker-flopsolve@beta`): everything since 0.5.0-beta.5.

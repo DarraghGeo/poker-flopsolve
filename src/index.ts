@@ -27,6 +27,8 @@ import { createEngine, threadProfiles } from './engine.ts';
 import type { WasmStorage } from './engine.ts';
 import type { WarmStartReport } from './warm.ts';
 import { matchTrees, warmStart } from './warm.ts';
+import type { LockedNode, LockSite, NodeLock } from './locks.ts';
+import { boardCards, carryLocks, holdLock, lineage, lockKey, lockRoom, nodeAt, pathOf, writeLocks } from './locks.ts';
 import type { SettleOptions } from './settle.ts';
 import { settlePlan, trackSettle } from './settle.ts';
 import { aliasHistories } from './history-merge.ts';
@@ -57,6 +59,7 @@ export * from './eval7.ts';
 export { activeCombos, parseRange, rangeWeight } from './range.ts';
 export type { ResolvedBoard } from './runouts.ts';
 export type { WarmStartReport } from './warm.ts';
+export type { LockedNode, LockStrategy, NodeLock } from './locks.ts';
 export { resolveSubgame } from './resolve.ts';
 export { rootPlay, rootPlayMovement, rootPlayNodes, trackSettle } from './settle.ts';
 export type { RootPlay, SettleOptions, SettleTracker } from './settle.ts';
@@ -1130,6 +1133,33 @@ export interface SolveOptions {
 	 * way, and `precision: 'f64'` on JavaScript.
 	 */
 	readonly wasmStorage?: WasmStorage;
+	/**
+	 * Node locks: strategies to hold decisions to, which the rest of the
+	 * tree is solved around — a player known to bet too rarely somewhere, a
+	 * line played one way by agreement. Each names a decision, a board
+	 * where the decision follows a deal, and a mix for every hand or for the
+	 * hands named; see `NodeLock`. A hand held to a mix plays it on every
+	 * iteration and in the solution, at any storage precision, on either
+	 * engine and on threads, and costs a locked block's size in memory.
+	 *
+	 * Exploitability, and so `targetPercent` and `settle`, is then measured
+	 * in the game with the locks in it: a best response cannot move a
+	 * locked hand off its mix, so a solve of a locked game reaches zero as
+	 * any other does. A run's locks can change while it solves
+	 * (`SolveRun.lock`, `SolveRun.unlock`); an empty list here keeps room
+	 * for a few so the first need not rebuild the run.
+	 *
+	 * A lock for one board lies over one for every board of the same
+	 * decision, hand by hand. With `isomorphism` on, a runout stands for
+	 * its mirror images, so a lock on it is one on them too, and a lock
+	 * that tells mirrored hands apart is refused. A decision whose
+	 * strategy several histories share (`shareHistories`) cannot be locked.
+	 * A `coarseStart` is solved without the locks.
+	 *
+	 * @throws from `createRun` if a lock names no decision or board of the
+	 *   spot, or is no strategy for its decision's actions
+	 */
+	readonly locks?: readonly NodeLock[];
 }
 
 /** See `SolveOptions.approximations`. */
@@ -1465,6 +1495,17 @@ export interface EditOptions {
 	readonly resume?: number;
 }
 
+/** Settings for `SolveRun.lock` and `SolveRun.unlock`. */
+export interface LockOptions {
+	/**
+	 * The iteration count the run resumes from, unless it was lower, so that
+	 * DCFR's discounting lets go of the average the other decisions had
+	 * before the change; a CFR+ run keeps its count and has its average
+	 * cleared. Default `RANGE_RESUME`, 10, as for `setRange`.
+	 */
+	readonly resume?: number;
+}
+
 /** A spot as `SolveRun.edit` would make it, and the strategy it would start from; see `SolveRun.preview`. */
 export interface EditPreview {
 	/** The edited spot: its tree is the one to draw. */
@@ -1575,6 +1616,42 @@ export interface SolveRun {
 	 *   hands than the run (a change of `isomorphism`, `runoutBuckets` or `minWeight`)
 	 */
 	preview(changes: SpotEdit): EditPreview;
+	/**
+	 * Hold a decision to a strategy and keep solving around it: node
+	 * locking on a live run. See `SolveOptions.locks` for what a lock is and
+	 * `NodeLock` for how one is written. The lock reads in the next
+	 * snapshot, before any iteration; iterations then move every other
+	 * decision — and the free hands of this one — to the best play around it.
+	 *
+	 * A lock on a decision and board that already has one replaces it. The
+	 * count resumes as after `setRange` (`LockOptions.resume`). Locks stay
+	 * through `setRange`, on a run that grows too, and through `edit`
+	 * wherever the decision is still there, by its line, with the same
+	 * actions; one whose decision an edit removed or reshaped is dropped,
+	 * and `locks` shows what is left.
+	 *
+	 * Where the run has no room for the lock it becomes a new run with
+	 * room, started from this one's regrets, as it does when it grows for a
+	 * hand: `solver` is the new one's from then on. `SolveOptions.locks`,
+	 * even empty, keeps room for a few flop-sized locks from the start.
+	 *
+	 * @param lock one lock or several, set together
+	 * @throws if a lock names no decision or board of the spot, is no
+	 *   strategy for its decision's actions, or is on an `analysisOnly` run;
+	 *   nothing has changed
+	 */
+	lock(lock: NodeLock | readonly NodeLock[], options?: LockOptions): void;
+	/**
+	 * Lift locks and keep solving: every lock of the run, those of one
+	 * decision, or the one for a single board of it. A hand set free starts
+	 * from the regrets it gathered while it was held.
+	 *
+	 * @param node the decision, by index or line; omitted, every lock goes
+	 * @param board as `NodeLock.board`; omitted, the decision's locks all go
+	 */
+	unlock(node?: number | string, board?: number | string | readonly number[], options?: LockOptions): void;
+	/** The locks the run holds, in the order they were set; each can be given back to `lock`. */
+	readonly locks: readonly LockedNode[];
 	/** Distance from equilibrium as a percentage of the pot. */
 	exploitabilityPercent(): number;
 	/**
@@ -1616,15 +1693,22 @@ export function createRun(spot: Spot, options: SolveOptions = {}): SolveRun {
 	// What a wider run is created with: neither the run this one was started
 	// from, which must not be held past its use, nor its relabelling or count,
 	// nor a coarse start, since the wider run has this one to start from.
-	const { warmStart: _source, warmCards: _cards, warmIteration: _count, ...kept } = options;
+	// Nor its locks, which each run after it is given as they then stand.
+	const { warmStart: _source, warmCards: _cards, warmIteration: _count, locks: _locks, ...kept } = options;
 	const { coarseStart: _coarse, ...approximations } = options.approximations ?? {};
 	const base: SolveOptions = { ...kept, ...(options.approximations ? { approximations } : {}) };
+	// Whether the run keeps lock tables: asked for at the start, or since.
+	let locking = options.locks !== undefined;
 	/**
 	 * Put a run on `next` in this one's place, started from its regrets:
 	 * what growing for a hand and editing the tree both come to.
 	 */
 	const replace = (next: Spot, resume: number | undefined, seeding: SolveOptions): void => {
 		const old = inner;
+		// Its locks come too, wherever the new tree still has their decisions.
+		const carried: SolveOptions = !locking
+			? {}
+			: { locks: seeding.locks ?? (next.tree === old.spot.tree ? old.locks : carryLocks(next, old.spot, old.locks)) };
 		const dcfr = (base.algorithm ?? 'dcfr') === 'dcfr';
 		const resumed = dcfr ? Math.min(old.totalIterations, resume ?? RANGE_RESUME) : old.totalIterations;
 		const before = earlier + old.completed;
@@ -1633,13 +1717,14 @@ export function createRun(spot: Spot, options: SolveOptions = {}): SolveRun {
 		// are borrowed (a browser); its storage stays readable.
 		old.close();
 		try {
-			made = createFixedRun(next, { ...base, ...seeding, warmStart: old as SolveRun, warmIteration: resumed }, before);
+			// A carried lock the new spot cannot hold is dropped; one just asked for is refused.
+			made = createFixedRun(next, { ...base, ...seeding, ...carried, warmStart: old as unknown as SolveRun, warmIteration: resumed }, before, !seeding.locks);
 		} catch (error) {
 			// Back on the spot it had: the same one, so the average and the
 			// count come too. If that fails as well, the run stays as it
 			// was, closed, and the first failure is the one to report.
 			try {
-				made = createFixedRun(old.spot, { ...base, warmStart: old as SolveRun }, before);
+				made = createFixedRun(old.spot, { ...base, ...(locking ? { locks: old.locks } : {}), warmStart: old as unknown as SolveRun }, before);
 			} catch {
 				throw error;
 			}
@@ -1656,6 +1741,15 @@ export function createRun(spot: Spot, options: SolveOptions = {}): SolveRun {
 		}
 		earlier = before;
 		inner = made;
+	};
+	/** Put a set of locks on the run: where it stands if it has the room, else on a new run with room. */
+	const relock = (next: readonly LockedNode[], settings: LockOptions, what: string): void => {
+		if (settings.resume !== undefined && !(Number.isInteger(settings.resume) && settings.resume >= 0)) {
+			throw new Error(`${what}: resume must be a whole number of iterations; got ${settings.resume}`);
+		}
+		if (inner.relock(next, settings.resume)) return;
+		locking = true;
+		replace(inner.spot, settings.resume, { locks: next, warmAverages: (base.algorithm ?? 'dcfr') === 'dcfr' });
 	};
 	return {
 		get spot() {
@@ -1769,6 +1863,18 @@ export function createRun(spot: Spot, options: SolveOptions = {}): SolveRun {
 				},
 			};
 		},
+		lock(lock, settings = {}) {
+			if (base.analysisOnly) throw new Error('lock: an analysisOnly run has only a loaded average, and nothing to solve around a lock with');
+			const added = (Array.isArray(lock) ? lock : [lock]) as readonly NodeLock[];
+			relock(inner.withLocks(added), settings, 'lock');
+		},
+		unlock(node, board, settings = {}) {
+			const next = inner.withoutLocks(node, board);
+			if (next.length !== inner.locks.length) relock(next, settings, 'unlock');
+		},
+		get locks() {
+			return inner.locks;
+		},
 		exploitabilityPercent() {
 			return inner.exploitabilityPercent();
 		},
@@ -1787,17 +1893,28 @@ export function createRun(spot: Spot, options: SolveOptions = {}): SolveRun {
 }
 
 /** What a run on one spot does itself; replacing it by another is `createRun`'s. */
-type FixedRun = Omit<SolveRun, 'edit' | 'preview'>;
+type FixedRun = Omit<SolveRun, 'edit' | 'preview' | 'lock' | 'unlock'> & {
+	/** The run's locks with these set over them, each checked against the spot; nothing changes. */
+	withLocks(added: readonly NodeLock[]): LockedNode[];
+	/** The run's locks without those `SolveRun.unlock` names; nothing changes. */
+	withoutLocks(node?: number | string, board?: number | string | readonly number[]): LockedNode[];
+	/** Make these the run's locks where it stands; false, with nothing changed, where it has no room for them. */
+	relock(next: readonly LockedNode[], resume: number | undefined): boolean;
+};
 
 /**
  * A run on the spot it was created for, whose `setRange` throws for a range
  * that spot cannot hold; `createRun` stands in front of it.
  *
  * @param before iterations the caller's run completed on the runs before this one, which its snapshots count too
+ * @param carried whether `options.locks` were another run's, of which one this spot cannot hold is left out rather than refused
  */
-function createFixedRun(spot: Spot, options: SolveOptions = {}, before = 0): FixedRun {
+function createFixedRun(spot: Spot, options: SolveOptions = {}, before = 0, carried = false): FixedRun {
 	if (options.analysisOnly && options.approximations?.currentProfileEv) {
 		throw new Error('approximations.currentProfileEv needs regrets, and an analysisOnly run has none');
+	}
+	if (options.analysisOnly && options.locks?.length) {
+		throw new Error('locks: an analysisOnly run has only a loaded average, and nothing to solve around a lock with');
 	}
 	// A saved strategy is loaded as float32 sums, so analysis stays there.
 	const maxBytes = spot.source.maxBytes ?? DEFAULT_MAX_BYTES;
@@ -1915,6 +2032,27 @@ function createFixedRun(spot: Spot, options: SolveOptions = {}, before = 0): Fix
 	const width = PRECISION_BYTES[precision];
 	const quantised = precision === 'i16';
 
+	// Node locks, checked before anything large is allocated, and room for
+	// twice what they need or a few flop-sized ones, so that locks set on
+	// the live run seldom ask for a new one.
+	const lockSite: LockSite = {
+		tree: spot.tree, runouts: spot.runouts, active, layout, chipScale: spot.chipScale,
+		symmetries: spotSymmetries.get(spot) ?? [],
+	};
+	let locked: LockedNode[] = [];
+	for (const lock of options.locks ?? []) {
+		try {
+			locked = setOver(lockSite, locked, holdLock(lockSite, lock));
+		} catch (error) {
+			if (!carried) throw error;
+		}
+	}
+	const lockNeeds = options.locks && !options.analysisOnly ? lockRoom(lockSite, locked) : null;
+	const lockSpace = lockNeeds && {
+		boards: Math.max(2 * lockNeeds.boards, 64),
+		slots: Math.max(2 * lockNeeds.slots, 4 * Math.max(1, layout.maxActions) * (spot.players[0].count + spot.players[1].count)),
+	};
+
 	// The engine owns the storage; the context sees it through views.
 	const engine = wantsEngine
 		? createEngine(
@@ -1922,6 +2060,7 @@ function createFixedRun(spot: Spot, options: SolveOptions = {}, before = 0): Fix
 					tree: spot.tree, runouts: spot.runouts, players: spot.players, layout, active, hands,
 					runoutWeight: weights, chipScale: spot.chipScale, sampling: samplingPlan,
 					...(storageEngine ? { storage: { source: options.wasmStorage!, quantised, compact } } : {}),
+					...(lockSpace ? { locks: lockSpace } : {}),
 				},
 				plan ? { plan, threads: requested, spawn: spawnEngineWorker } : undefined,
 			)
@@ -1991,7 +2130,17 @@ function createFixedRun(spot: Spot, options: SolveOptions = {}, before = 0): Fix
 		// is easy to miss.
 		totalMass: matchupMass(spot.players[0].weights, spot.players[1].weights) * weights[0],
 		dcfr: (options.algorithm ?? 'dcfr') === 'dcfr',
+		locks: !lockSpace
+			? null
+			: engine
+				? engine.locks
+				: {
+						node: new Int32Array(allocate(spot.tree.nodeCount * 4)),
+						board: new Int32Array(allocate(lockSpace.boards * 4)),
+						store: new Float32Array(allocate(lockSpace.slots * 4)),
+					},
 	};
+	if (ctx.locks) writeLocks(ctx.locks, lockSite, locked);
 	if (samplingPlan) ctx.sampling = makeSampling(samplingPlan, engine?.sampling ?? undefined, allocate);
 	if (layout.shared) ctx.discounted = engine?.discounted ?? new Int32Array(layout.blocks);
 
@@ -2047,6 +2196,33 @@ function createFixedRun(spot: Spot, options: SolveOptions = {}, before = 0): Fix
 	const threadCount = pool ? pool.workers : engine ? engine.threads : 1;
 	let completed = 0;
 	const nextRange = new Float64Array(COMBOS);
+	/**
+	 * Go on from a change of range or of locks: the count resumes early, so
+	 * the discounting forgets the average the play before it left.
+	 */
+	const resumeFrom = (resume: number | undefined): void => {
+		// The count resumes early, so the discounting forgets the old range's average.
+		let resumed = offset + completed;
+		if (ctx.dcfr) {
+			resumed = Math.min(resumed, resume ?? RANGE_RESUME);
+			offset = resumed - completed;
+		} else if (ctx.regret.length > 0 || ctx.compactRegret) {
+			// CFR+ never discounts its average, so the old range's is
+			// cleared, a pass over the storage, and the count kept: its
+			// regrets carry the strategy, and scaled down or counted from
+			// an earlier iteration they did worse than from cold. Not on
+			// an analysis-only run, whose loaded average is all it has.
+			ctx.strategySum.fill(0);
+			ctx.sumScale?.fill(0);
+			ctx.compactSum?.forEach((sums) => sums.fill(0));
+			ctx.sumShift?.forEach((shifts) => shifts.fill(0));
+		}
+		// A shared block's last discount is an iteration the count will pass again.
+		ctx.discounted?.fill(0);
+		// Baselines were the old range's values; discounts are owed from the resumed count.
+		ctx.sampling?.lastWalk.fill(0);
+		ctx.sampling?.lastUpdate.fill(resumed);
+	};
 
 	return {
 		spot,
@@ -2139,27 +2315,41 @@ function createFixedRun(spot: Spot, options: SolveOptions = {}, before = 0): Fix
 			(spot as { source: SpotConfig }).source = player === 0
 				? { ...spot.source, oop: nextRange.slice(), oopReserve: stored }
 				: { ...spot.source, ip: nextRange.slice(), ipReserve: stored };
-			// The count resumes early, so the discounting forgets the old range's average.
-			let resumed = offset + completed;
-			if (ctx.dcfr) {
-				resumed = Math.min(resumed, options.resume ?? RANGE_RESUME);
-				offset = resumed - completed;
-			} else if (ctx.regret.length > 0 || ctx.compactRegret) {
-				// CFR+ never discounts its average, so the old range's is
-				// cleared, a pass over the storage, and the count kept: its
-				// regrets carry the strategy, and scaled down or counted from
-				// an earlier iteration they did worse than from cold. Not on
-				// an analysis-only run, whose loaded average is all it has.
-				ctx.strategySum.fill(0);
-				ctx.sumScale?.fill(0);
-				ctx.compactSum?.forEach((sums) => sums.fill(0));
-				ctx.sumShift?.forEach((shifts) => shifts.fill(0));
+			resumeFrom(options.resume);
+		},
+		withLocks(added) {
+			let next = locked;
+			for (const lock of added) next = setOver(lockSite, next, holdLock(lockSite, lock));
+			return next;
+		},
+		withoutLocks(node, board) {
+			if (node === undefined) return [];
+			const at = typeof node === 'string' ? nodeAt(spot.tree, spot.chipScale, node) : node;
+			if (typeof node === 'string' && at < 0) throw new Error(`unlock: no decision at "${node}"; a line is written as Solution.path writes it`);
+			if (!locked.some((lock) => lock.node === at)) return locked;
+			const cards = boardCards(lockSite, at, board, 'unlock');
+			if (!cards) return locked.filter((lock) => lock.node !== at);
+			const key = `${at}:${spot.resolveBoard(cards).board}`;
+			const next = locked.filter((lock) => lockKey(lockSite, lock) !== key);
+			if (next.length === locked.length && locked.some((lock) => lock.node === at && !lock.board)) {
+				throw new Error(
+					`unlock: "${pathOf(spot.tree, spot.chipScale, at)}" is locked on every board, not on this one alone; ` +
+						'unlock the decision, or lock this board to another strategy',
+				);
 			}
-			// A shared block's last discount is an iteration the count will pass again.
-			ctx.discounted?.fill(0);
-			// Baselines were the old range's values; discounts are owed from the resumed count.
-			ctx.sampling?.lastWalk.fill(0);
-			ctx.sampling?.lastUpdate.fill(resumed);
+			return next;
+		},
+		relock(next, resume) {
+			if (!ctx.locks) return false;
+			const needs = lockRoom(lockSite, next);
+			if (needs.boards > ctx.locks.board.length || needs.slots > ctx.locks.store.length) return false;
+			writeLocks(ctx.locks, lockSite, next);
+			locked = [...next];
+			resumeFrom(resume);
+			return true;
+		},
+		get locks() {
+			return locked;
 		},
 		close() {
 			// Snapshots stay usable afterwards, on this thread alone.
@@ -2176,6 +2366,8 @@ function createFixedRun(spot: Spot, options: SolveOptions = {}, before = 0): Fix
 				workers: threadCount,
 				precision,
 				wasmStorage: options.wasmStorage,
+				// The locks are the caller's in the real game too, by their cards.
+				...(locked.length > 0 ? { locks: locked } : {}),
 			});
 			try {
 				warmStart(real.solver.ctx, ctx, true);
@@ -2191,6 +2383,12 @@ function createFixedRun(spot: Spot, options: SolveOptions = {}, before = 0): Fix
 			);
 		},
 	};
+}
+
+/** A run's locks with one more set: over the lock on the same decision and board, if there is one. */
+function setOver(site: LockSite, locks: readonly LockedNode[], lock: LockedNode): LockedNode[] {
+	const key = lockKey(site, lock);
+	return [...locks.filter((other) => lockKey(site, other) !== key), lock];
 }
 
 /** Validate `SpotConfig.compactStorage` into the solver's plan. */
@@ -2619,28 +2817,11 @@ function makeSolution(
 	currentProfileEv: boolean,
 ): Solution {
 	const { tree } = spot;
-	const parent = new Int32Array(tree.nodeCount).fill(-1);
-	const viaEdge = new Int32Array(tree.nodeCount).fill(-1);
-	for (let node = 0; node < tree.nodeCount; node++) {
-		for (let e = 0; e < tree.numEdges[node]; e++) {
-			const edge = tree.firstEdge[node] + e;
-			parent[tree.edgeChild[edge]] = node;
-			viaEdge[tree.edgeChild[edge]] = edge;
-		}
-	}
+	const { parent, viaEdge } = lineage(tree);
 
 	const label = (edge: number): string => actionLabel(tree.edgeAction[edge], tree.edgeTarget[edge], spot.chipScale);
 
-	const path = (node: number): string => {
-		const steps: string[] = [];
-		let current = node;
-		while (parent[current] >= 0) {
-			const owner = parent[current];
-			steps.push(tree.kind[owner] === NodeKind.Decision ? label(viaEdge[current]) : '/');
-			current = owner;
-		}
-		return steps.reverse().join(' ') || '(root)';
-	};
+	const path = (node: number): string => pathOf(tree, spot.chipScale, node);
 	const reachAt = (node: number, board: number, player: 0 | 1): Float64Array => {
 		const index = spot.players[player];
 		const reach = new Float64Array(COMBOS);

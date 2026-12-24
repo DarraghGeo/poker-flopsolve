@@ -20,6 +20,7 @@ import { linesWithin } from './hybrid.ts';
 import { activeCombos, parseRange } from './range.ts';
 import type { EditPreview, ShareHistories, Solution, SolveOptions, SolveRun, SpotConfig, SpotEdit, StreetCompression, SubgameBetting } from './index.ts';
 import { createRun, defineSpot, runToStop, solve } from './index.ts';
+import type { LockedNode, NodeLock } from './locks.ts';
 import type { PresetChanges, SettingChange } from './presets.ts';
 import { presetChanges, samplingNote } from './presets.ts';
 import type { ResolvedSubgame, ResolveOptions } from './resolve.ts';
@@ -99,6 +100,19 @@ export interface LiteOptions {
 export interface SolveLiteOptions
 	extends LiteOptions,
 		Pick<SolveOptions, 'workers' | 'precision' | 'wasmStorage' | 'algorithm' | 'onProgress' | 'targetPercent'> {
+	/**
+	 * Node locks on the blueprint (`SolveOptions.locks`): decisions held to
+	 * a strategy, which the blueprint is solved around. Nodes and lines are
+	 * the blueprint's own (`LiteSolution.solution`, or `litePreset`'s
+	 * `config` defined): its first street is the caller's, so a line there
+	 * reads the same, and its later streets keep one bet size. A decision of
+	 * the first street or of the turn can be locked; most river decisions of
+	 * a flop blueprint share their strategy between histories and cannot
+	 * be, unless their line is kept (`keepLines`, `keepBudget`): lock those
+	 * where the street is solved again, with `LiteResolveOptions.locks`. A lock for
+	 * one turn card holds for the cards `runoutBuckets` folds onto it too.
+	 */
+	readonly locks?: SolveOptions['locks'];
 	/** Iteration cap. Default 2000; the solve normally settles well before. */
 	readonly iterations?: number;
 	/** The stop on the root play (`SolveOptions.settle`); false to run to `iterations`. Default {}, its own defaults; tolerance 0.005 unless given when `keepBudget` keeps lines. */
@@ -504,6 +518,28 @@ export interface LiteSession {
 	 * improving past its settle point. Returns the new `current`.
 	 */
 	refine(iterations: number): LiteSolution;
+	/**
+	 * Hold a decision of the blueprint to a strategy and settle the
+	 * blueprint again around it (`SolveRun.lock`): node locking on the live
+	 * blueprint. Which decisions can be locked, and how they are named, is
+	 * as for `SolveLiteOptions.locks`. Locks stay through `setRange` and
+	 * through `edit` where their decision does. Returns the new `current`;
+	 * the one before it is stale.
+	 *
+	 * @param lock one lock or several, set together
+	 * @throws if a lock cannot be set, changing nothing; or from the
+	 *   settling after it, with the lock set and `current` the blueprint as
+	 *   far as it got
+	 */
+	lock(lock: NodeLock | readonly NodeLock[]): LiteSolution;
+	/**
+	 * Lift every lock, those of one decision, or the one for a single board
+	 * of it (`SolveRun.unlock`), and settle the blueprint again. Returns the
+	 * new `current`.
+	 */
+	unlock(node?: number | string, board?: number | string | readonly number[]): LiteSolution;
+	/** The locks the blueprint holds (`SolveRun.locks`). */
+	readonly locks: readonly LockedNode[];
 	/** Iterations run since the session opened, over every range. */
 	readonly iterations: number;
 	/** Release the threads. `current` stays readable. */
@@ -577,7 +613,8 @@ export function openLite(config: SpotConfig, options: OpenLiteOptions = {}): Lit
 	// Validated before anything is solved.
 	if (resettle) settlePlan(resettle);
 	const compress = options.compressRanges ? (options.compressRanges === true ? {} : options.compressRanges) : null;
-	let run = createRun(defineSpot(preset.config), preset.options);
+	// Room for locks from the start, so the first one set need not rebuild the run.
+	let run = createRun(defineSpot(preset.config), { ...preset.options, locks: preset.options.locks ?? [] });
 	let source = config;
 	// Iterations of the runs before this one: a range that cannot change in place gets a new run.
 	let earlier = 0;
@@ -602,6 +639,18 @@ export function openLite(config: SpotConfig, options: OpenLiteOptions = {}): Lit
 		reading(runToStop(run, plan ? { ...rest, settle: plan } : rest));
 	/** Where a changed range's count resumes: early under DCFR, kept under CFR+ (`SolveRun.setRange`). */
 	const resumed = (): number => (options.algorithm === 'cfr+' ? run.totalIterations : Math.min(run.totalIterations, LITE_RESUME));
+
+	/** Settle again after a change of locks. */
+	const relocked = (): LiteSolution => {
+		try {
+			current = settleRun(resettle);
+		} catch (error) {
+			// The locks have changed all the same: `current` must read the storage as it is.
+			current = reading(run.snapshot([], 'iterations'));
+			throw error;
+		}
+		return current;
+	};
 
 	let current: LiteSolution;
 	try {
@@ -639,13 +688,13 @@ export function openLite(config: SpotConfig, options: OpenLiteOptions = {}): Lit
 				old.close();
 				let replacement: SolveRun;
 				try {
-					replacement = createRun(spot, { ...preset.options, warmStart: old, warmIteration: count });
+					replacement = createRun(spot, { ...preset.options, locks: old.locks, warmStart: old, warmIteration: count });
 				} catch (error) {
 					// Back on the ranges it had: the same spot, so the average comes
 					// too. If that fails as well the session keeps its closed run,
 					// and the first failure is the one to report.
 					try {
-						replacement = createRun(old.spot, { ...preset.options, warmStart: old });
+						replacement = createRun(old.spot, { ...preset.options, locks: old.locks, warmStart: old });
 					} catch {
 						throw error;
 					}
@@ -688,6 +737,18 @@ export function openLite(config: SpotConfig, options: OpenLiteOptions = {}): Lit
 			current = reading(run.snapshot([], 'iterations'));
 			return current;
 		},
+		lock(lock) {
+			run.lock(lock, { resume: LITE_RESUME });
+			return relocked();
+		},
+		unlock(node, board) {
+			const before = run.locks.length;
+			run.unlock(node, board, { resume: LITE_RESUME });
+			return run.locks.length === before ? current : relocked();
+		},
+		get locks() {
+			return run.locks;
+		},
 		close() {
 			run.close();
 		},
@@ -728,7 +789,7 @@ export function litePreset(config: SpotConfig, options: SolveLiteOptions = {}): 
 		iterations: options.iterations ?? 2000,
 		...(settle ? { settle } : {}),
 		...(sampling ? { approximations: { chanceSampling: sampling } } : {}),
-		...pick(options, ['workers', 'precision', 'wasmStorage', 'algorithm', 'onProgress', 'targetPercent']),
+		...pick(options, ['workers', 'precision', 'wasmStorage', 'algorithm', 'onProgress', 'targetPercent', 'locks']),
 	};
 
 	// Each setting compared by what it does, so equivalent spellings
@@ -906,6 +967,11 @@ export function bettingFrom(config: SpotConfig, round: number): SubgameBetting {
  *
  * `exact` is spent: its strategy is overwritten, so read anything else from
  * it first and close it after.
+ *
+ * A Lite solve with node locks is measured in the locked game only if
+ * `exact` holds the same locks (`SolveOptions.locks`, by line and cards);
+ * without them the figure counts what the locked hands could gain by
+ * leaving their locks.
  *
  * @param lite the Lite solve, or any solve of the same board
  * @param exact a run of the full game: same board, unshared histories
