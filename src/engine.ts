@@ -21,7 +21,7 @@
  */
 
 import { COMBOS } from './cards.ts';
-import type { ActiveLists, CompactPlan, Layout, PlayerIndex, RegretStore, RootTraversal, SamplingPlan, SumStore } from './cfr.ts';
+import type { ActiveLists, CompactPlan, Layout, LockTables, PlayerIndex, RegretStore, RootTraversal, SamplingPlan, SumStore } from './cfr.ts';
 import { dcfrFactors, Mode, treeDepth } from './cfr.ts';
 import type { HandSpace } from './hands.ts';
 import type { Runouts } from './runouts.ts';
@@ -112,6 +112,8 @@ export interface EngineInput {
 	 * bits, as `precision: 'i16'` does.
 	 */
 	readonly storage?: { readonly source: WasmStorage; readonly quantised: boolean; readonly compact: CompactPlan | null };
+	/** Room for node locks (`LockTables`): boards of locked nodes, and slots of locked blocks. Unset for none. */
+	readonly locks?: { readonly boards: number; readonly slots: number };
 }
 
 /** Compact storage's arrays, per chunk, as `Context` holds them; views onto the engine's memory. */
@@ -137,6 +139,8 @@ export interface Engine {
 	readonly sampling: { baseline: Float32Array; lastWalk: Int32Array; lastUpdate: Int32Array } | null;
 	/** With shared storage, `Context.discounted` as a view onto the engine's memory; else null. */
 	readonly discounted: Int32Array | null;
+	/** With `EngineInput.locks`, the lock tables as views onto the engine's memory; else null. */
+	readonly locks: LockTables | null;
 	/** Install as the solver's root traversal; `dcfr` picks the update rule. */
 	root(dcfr: boolean): RootTraversal;
 	/** Release worker threads, if any. */
@@ -201,6 +205,8 @@ export interface EngineWorkerSetup {
 	readonly settings: SharedArrayBuffer;
 	/** With shared storage: where the discount marks, the block table and the weighted nodes (or 0) sit. */
 	readonly shared?: readonly [number, number, number];
+	/** With node locks: where `LockTables`' node, board and store tables sit. */
+	readonly locks?: readonly [number, number, number];
 	/** Set for the storage engine, whose updates need the iteration on every walk. */
 	readonly storage?: boolean;
 	/**
@@ -403,6 +409,15 @@ export function createEngine(
 				weighted: layout.reachWeighted ? add(layout.reachWeighted) : -1,
 			}
 		: null;
+	// Node locks' tables, only with room asked for. None is `empty`: locks
+	// are written whenever they are set, which `touchStorage` must not undo.
+	const lock = input.locks
+		? {
+				node: add(new Int32Array(tree.nodeCount).fill(-1)),
+				board: add(null, input.locks.boards * 4, false),
+				store: add(null, input.locks.slots * 4, false),
+			}
+		: null;
 	// 16-bit and compact storage's settings, scales and chunks, only on the storage engine.
 	const chunks = compact ? layout.chunkSlots.length : 0;
 	const stored = storage
@@ -512,6 +527,15 @@ export function createEngine(
 	const weightedAt = share && share.weighted >= 0 ? offsets[share.weighted] : 0;
 	if (share) exports.setShared(offsets[share.marks], offsets[share.blockOffset], weightedAt);
 	const discounted = share ? new Int32Array(memory.buffer, offsets[share.marks], layout.blocks) : null;
+	const lockArgs = lock ? ([offsets[lock.node], offsets[lock.board], offsets[lock.store]] as const) : null;
+	if (lockArgs) exports.setLocks(lockArgs[0], lockArgs[1], lockArgs[2]);
+	const locks: LockTables | null = lock
+		? {
+				node: new Int32Array(memory.buffer, offsets[lock.node], tree.nodeCount),
+				board: new Int32Array(memory.buffer, offsets[lock.board], input.locks!.boards),
+				store: new Float32Array(memory.buffer, offsets[lock.store], input.locks!.slots),
+			}
+		: null;
 
 	const regret: RegretStore = quantised
 		? new Int16Array(memory.buffer, offsets[REGRET], layout.totalSlots)
@@ -579,6 +603,7 @@ export function createEngine(
 				boardValues: offsets[boardValues], schedule: scheduleBuffer,
 				stride, control: controlBuffer, settings: settingsBuffer,
 				...(share ? { shared: [offsets[share.marks], offsets[share.blockOffset], weightedAt] as const } : {}),
+				...(lockArgs ? { locks: lockArgs } : {}),
 				...(stored ? { storage: true } : {}),
 				...(samplingArgs ? { sampling: samplingArgs } : {}),
 				profile: [profileBuffer, PROFILE.busy + w],
@@ -752,6 +777,7 @@ export function createEngine(
 		compact: compactViews,
 		sampling: samplingViews,
 		discounted,
+		locks,
 		threads,
 		profile,
 		root(dcfr) {
@@ -785,6 +811,7 @@ export interface EngineExports {
 	): void;
 	setIteration(t: number, dcfr: number): void;
 	setShared(marks: number, blockOffsets: number, weighted: number): void;
+	setLocks(nodes: number, boards: number, store: number): void;
 	run(mode: number, traverser: number, me: number, opp: number, positive: number, negative: number, sum: number, weight: number, clamp: number): number;
 	runChance(mode: number, traverser: number, node: number, me: number, opp: number, positive: number, negative: number, sum: number, weight: number, clamp: number): number;
 }

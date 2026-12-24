@@ -56,6 +56,15 @@ export interface ResolveOptions {
 	 * `measure`, which compares against the blueprint's own ranges.
 	 */
 	readonly ranges?: readonly [Float64Array, Float64Array];
+	/**
+	 * Node locks in the subgame (`SolveOptions.locks`): decisions of it held
+	 * to a strategy, which it is solved around. Nodes and lines are the
+	 * subgame's own, from its root: its first decision is node 0, `'(root)'`.
+	 * The blueprint's own locks shape the ranges it brings to the node and
+	 * stop there: the subgame is a new game, whose decisions are free unless
+	 * locked here, so a blueprint lock at or below the node is given again.
+	 */
+	readonly locks?: SolveOptions['locks'];
 }
 
 /** A re-solved subgame. */
@@ -112,7 +121,7 @@ export function resolveSubgame(blueprint: Solution, node: number, board: number,
 	const live = liveCombos(spot.players);
 	const blueprintValues = open ? bestResponseAt(blueprint.solver.ctx, node, board, opponent, base, mine) : null;
 
-	const run = createRun(spot, { ...options.solve });
+	const run = createRun(spot, { ...options.solve, ...(options.locks ? { locks: options.locks } : {}) });
 	try {
 		run.step(iterations);
 		let alternative: Float64Array | null = null;

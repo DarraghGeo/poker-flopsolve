@@ -200,6 +200,30 @@ export function setShared(marks: usize, blockOffsets: usize, weighted: usize): v
 	weightedNodes = weighted;
 }
 
+// Node locks (`LockTables` in src/cfr.ts): per node where its boards start in
+// `lockBoard`, per board of a locked node where its block's rows start in
+// `lockStore`, and the locked probabilities, -1 for a hand left free. Off
+// while 0.
+let lockNode: usize = 0;
+let lockBoard: usize = 0;
+let lockStore: usize = 0;
+
+/** Turn node locks on: the three tables of `LockTables`. */
+export function setLocks(nodes: usize, boards: usize, store: usize): void {
+	lockNode = nodes;
+	lockBoard = boards;
+	lockStore = store;
+}
+
+/** Where a node's locked rows on a board start, or 0 where it has no lock. */
+@inline function lockRows(node: i32, board: i32): usize {
+	if (lockNode === 0) return 0;
+	const first = i32At(lockNode, node);
+	if (first < 0) return 0;
+	const at = i32At(lockBoard, first + board);
+	return at < 0 ? 0 : lockStore + (<usize>at << 2);
+}
+
 /** The iteration a training walk is for, counted from 1, and whether it runs DCFR. */
 export function setIteration(t: i32, dcfr: i32): void {
 	iteration = t;
@@ -598,10 +622,29 @@ function traverse(traverser: i32, node: i32, board: i32, reachMe: usize, reachOp
 	} else if (mode === TRAIN) matchRegret(base, actions, n, strategy);
 	else matchAverage(sumBase, base, actions, n, strategy);
 
+	// A locked hand plays its lock whatever is stored for it, as `traverse`
+	// in src/cfr.ts.
+	const locked = lockRows(node, board);
+	if (locked !== 0) {
+		for (let j = 0, count = actions * n; j < count; j++) {
+			const v = f32At(locked, j);
+			if (v >= 0) store<f32>(strategy + (<usize>j << 2), v);
+		}
+	}
+
 	if (isTraverser && mode === BEST_RESPONSE) {
 		for (let a = 0; a < actions; a++) {
 			const value = traverse(traverser, i32At(edgeChild, edgeBase + a), board, reachMe, reachOpp, depth + 1);
-			if (a === 0) memory.copy(out, value, <usize>myCount << 2);
+			if (locked !== 0) {
+				// A locked hand has no choice to make: it plays its lock.
+				const row = strategy + <usize>a * rowStride;
+				for (let i = 0; i < myCount; i++) {
+					const o = <usize>i << 2;
+					const v = load<f32>(value + o);
+					if (f32At(locked, i) >= 0) store<f32>(out + o, (a === 0 ? 0 : load<f32>(out + o)) + load<f32>(row + o) * v);
+					else if (a === 0 || v > load<f32>(out + o)) store<f32>(out + o, v);
+				}
+			} else if (a === 0) memory.copy(out, value, <usize>myCount << 2);
 			else for (let i = 0; i < myCount; i++) {
 				const v = f32At(value, i);
 				if (v > f32At(out, i)) store<f32>(out + (<usize>i << 2), v);
@@ -666,6 +709,16 @@ function traverse(traverser: i32, node: i32, board: i32, reachMe: usize, reachOp
 				const v = load<f32>(out + o);
 				store<f32>(actionRow + o, v + load<f32>(reachMe + o) * (load<f32>(actionRow + o) - v));
 			}
+		}
+	}
+	if (locked !== 0 && isTraverser && mode === TRAIN && applyUpdates) {
+		// A locked hand gathers no regret while it is held: each of its
+		// actions reads as worth what the hand gets.
+		for (let i = 0; i < myCount; i++) {
+			if (f32At(locked, i) < 0) continue;
+			const o = <usize>i << 2;
+			const v = load<f32>(out + o);
+			for (let a = 0; a < actions; a++) store<f32>(actionValues + <usize>a * rowStride + o, v);
 		}
 	}
 	if (STORAGE && isTraverser && mode === TRAIN && applyUpdates && chunk >= 0) {

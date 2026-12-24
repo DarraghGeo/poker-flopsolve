@@ -1,0 +1,4 @@
+two-tone, 4 thread(s): first solve 320 it, ev 48.04
+  in position checks behind: session 25.9 s (240 it), ev 50.86; solveLite 31.0 s (320 it), ev 50.84
+  lifted: session 23.8 s (240 it), ev 48.15; solveLite 30.7 s (320 it), ev 48.04
+  out of position slow-plays: session 21.2 s (200 it), ev 48.11; solveLite 32.8 s (300 it), ev 47.97

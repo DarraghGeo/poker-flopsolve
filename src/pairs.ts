@@ -267,7 +267,7 @@ function walk(
 	const stride = activeCount;
 	const slotBase = ctx.layout.offset[node] + actions * ctx.layout.rowStart[listSlot];
 	const strategy = buffers.strategy[depth];
-	storedStrategy(ctx, node, slotBase, actions, stride, strategy);
+	storedStrategy(ctx, node, board, slotBase, actions, stride, strategy);
 
 	// The traverser's values are counterfactual: its own reach never enters.
 	if (owner === traverser) {

@@ -55,6 +55,7 @@ export function serveEngine(setup: EngineWorkerSetup): void {
 		setExchange(entries: number, reach: number, values: number, stride: number): void;
 		setPhase(phase: number, apply: number): void;
 		setShared(marks: number, blockOffsets: number, weighted: number): void;
+		setLocks(nodes: number, boards: number, store: number): void;
 		setSampling(
 			rounds: number, p: number, every: number, unbiased: number, catchUp: number,
 			baseOffsets: number, boardOffsets: number, walkOffsets: number,
@@ -74,6 +75,9 @@ export function serveEngine(setup: EngineWorkerSetup): void {
 	engine.setPhase(0, 1);
 	const shared = setup.shared;
 	if (shared) engine.setShared(shared[0], shared[1], shared[2]);
+	// Node locks are in the shared memory too, at the main thread's offsets.
+	const locks = setup.locks;
+	if (locks) engine.setLocks(locks[0], locks[1], locks[2]);
 	// Chance sampling's state is in the shared memory, at the main thread's offsets.
 	const s = setup.sampling;
 	if (s) engine.setSampling(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11]);
