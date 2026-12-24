@@ -1,0 +1,6 @@
+river, 1 thread(s), to 0.3%: cold 0.01 s (25 it); cold with the lock 0.00 s (20 it); lock 0.33 ms then 0.00 s (15 it), ev 53.47 to 49.27; unlock 0.19 ms then 0.00 s (20 it), ev 53.51
+turn, 1 thread(s), to 0.3%: cold 0.90 s (70 it); cold with the lock 0.63 s (45 it); lock 0.22 ms then 0.51 s (40 it), ev 54.91 to 52.48; unlock 0.04 ms then 0.55 s (40 it), ev 55.02
+flop, 1 thread(s), to 0.5%: cold 28.11 s (45 it); cold with the lock 26.67 s (45 it); lock 0.23 ms then 12.77 s (20 it), ev 54.26 to 53.15; unlock 0.04 ms then 13.85 s (25 it), ev 54.32
+river, 4 thread(s), to 0.3%: cold 0.01 s (25 it); cold with the lock 0.00 s (20 it); lock 0.62 ms then 0.00 s (15 it), ev 53.47 to 49.27; unlock 0.47 ms then 0.00 s (20 it), ev 53.51
+turn, 4 thread(s), to 0.3%: cold 0.52 s (70 it); cold with the lock 0.34 s (45 it); lock 0.41 ms then 0.43 s (40 it), ev 54.91 to 52.48; unlock 0.05 ms then 0.30 s (40 it), ev 55.02
+flop, 4 thread(s), to 0.5%: cold 8.22 s (45 it); cold with the lock 8.72 s (45 it); lock 0.20 ms then 4.03 s (20 it), ev 54.26 to 53.15; unlock 0.04 ms then 4.96 s (25 it), ev 54.32

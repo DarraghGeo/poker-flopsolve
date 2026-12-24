@@ -215,6 +215,8 @@ export interface WorkerSetup {
 	 * Each thread reads and writes only its own runouts' entries.
 	 */
 	readonly sampling: readonly [SharedArrayBuffer, SharedArrayBuffer, SharedArrayBuffer] | null;
+	/** Node locks' node, board and store tables (`LockTables`), else null; the main thread alone writes them, between traversals. */
+	readonly locks: readonly [SharedArrayBuffer, SharedArrayBuffer, SharedArrayBuffer] | null;
 	readonly control: SharedArrayBuffer;
 	readonly exchange: SharedArrayBuffer;
 	readonly entryCount: number;
@@ -272,6 +274,16 @@ export function startPool(
 			})
 		: null;
 
+	// As sampling's: each of the lock tables whole, in a shared buffer of its own.
+	const lockBuffers = ctx.locks
+		? ([ctx.locks.node, ctx.locks.board, ctx.locks.store] as const).map((view) => {
+				if (!(view.buffer instanceof SharedArrayBuffer) || view.byteOffset !== 0 || view.byteLength !== view.buffer.byteLength) {
+					throw new Error('node locks on worker threads need their tables in shared buffers of their own');
+				}
+				return view.buffer;
+			})
+		: null;
+
 	for (let w = 0; w < spawned; w++) {
 		const setup: WorkerSetup = {
 			workerId: w,
@@ -289,6 +301,7 @@ export function startPool(
 			sumShift: ctx.sumShift?.map((chunk) => chunk.buffer as SharedArrayBuffer) ?? null,
 			compactScale: (ctx.compactScale?.buffer as SharedArrayBuffer | undefined) ?? null,
 			sampling: samplingBuffers ? [samplingBuffers[0], samplingBuffers[1], samplingBuffers[2]] : null,
+			locks: lockBuffers ? [lockBuffers[0], lockBuffers[1], lockBuffers[2]] : null,
 			control: controlBuffer,
 			exchange: exchangeBuffer,
 			entryCount,

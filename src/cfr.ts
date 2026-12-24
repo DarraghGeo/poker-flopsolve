@@ -466,6 +466,54 @@ export interface Context {
 	 * null for unshared storage, where every block is visited once.
 	 */
 	discounted?: Int32Array | null;
+	/** Node locks (`SolveOptions.locks`); unset or null where the run holds none. */
+	readonly locks?: LockTables | null;
+}
+
+/**
+ * Node locks: strategies some hands are made to play at some decision nodes,
+ * which training then solves around.
+ *
+ * A lock overrides what is read, not what is stored: wherever a strategy is
+ * read at a locked block — training, the average, a best response — the
+ * locked hands' rows are taken from `store` instead, so a lock is exact at
+ * every storage precision and the updates stay as they are. A locked hand
+ * gathers no regret while it is held (each action is read as worth what the
+ * hand gets), so its stored regrets are those it had before, fading as the
+ * discounting has them, and training carries on from them when the lock is
+ * lifted. Gathered against the lock instead they grow without bound: lifting
+ * a lock then took hundreds of iterations to undo where this takes tens.
+ *
+ * In a best response the locked hands do not choose: they play their lock,
+ * so exploitability measures the distance to the equilibrium of the game
+ * with the locks in it.
+ */
+export interface LockTables {
+	/** Per node: where its boards start in `board`, else -1. */
+	readonly node: Int32Array;
+	/** Per board of a locked node: where its block's rows start in `store`, else -1. */
+	readonly board: Int32Array;
+	/**
+	 * Locked probabilities, laid out as the block's storage is: `actions`
+	 * rows of the owner's hands on that board. A hand left free has -1 in
+	 * every row.
+	 */
+	readonly store: Float32Array;
+}
+
+/** Where a node's block on a board starts in the lock store, or -1 where it has no lock. */
+export function lockAt(locks: LockTables | null | undefined, node: number, board: number): number {
+	if (!locks) return -1;
+	const first = locks.node[node];
+	return first < 0 ? -1 : locks.board[first + board];
+}
+
+/** Put a block's locked rows over the strategy just read for it. */
+function applyLock(store: Float32Array, at: number, length: number, strategy: Float32Array | Float64Array): void {
+	for (let j = 0; j < length; j++) {
+		const locked = store[at + j];
+		if (locked >= 0) strategy[j] = locked;
+	}
 }
 
 /** How chance sampling picks deals; see `Approximations.chanceSampling`. */
@@ -1357,14 +1405,25 @@ export function traverse(
 	} else {
 		averageStrategy(ctx.strategySum, slotBase, actions, stride, strategy, ctx.regret);
 	}
+	// A locked hand plays its lock whatever is stored for it; see `LockTables`.
+	const locked = lockAt(ctx.locks, node, board);
+	if (locked >= 0) applyLock(ctx.locks!.store, locked, length, strategy);
 
 	if (isTraverser && mode === Mode.BestResponse) {
+		const lockRows = locked >= 0 ? ctx.locks!.store : null;
 		for (let a = 0; a < actions; a++) {
 			const value = traverse(
 				ctx, buffers, mode, traverser, iterWeight,
 				tree.edgeChild[edgeBase + a], board, reachMe, reachOpp, depth + 1,
 			);
-			if (a === 0) {
+			if (lockRows !== null) {
+				// A locked hand has no choice to make: it plays its lock.
+				const row = a * stride;
+				for (let i = 0; i < myCount; i++) {
+					if (lockRows[locked + i] >= 0) out[i] = (a === 0 ? 0 : out[i]) + strategy[row + i] * value[i];
+					else if (a === 0 || value[i] > out[i]) out[i] = value[i];
+				}
+			} else if (a === 0) {
 				for (let i = 0; i < myCount; i++) out[i] = value[i];
 			} else {
 				for (let i = 0; i < myCount; i++) if (value[i] > out[i]) out[i] = value[i];
@@ -1412,6 +1471,17 @@ export function traverse(
 			for (let i = 0; i < myCount; i++) {
 				actionValues[offset + i] = out[i] + reachMe[i] * (actionValues[offset + i] - out[i]);
 			}
+		}
+	}
+	if (locked >= 0 && isTraverser && mode === Mode.Train && ctx.applyUpdates) {
+		// A locked hand gathers no regret while it is held: each of its
+		// actions reads as worth what the hand gets, so what it had gathered
+		// before only fades as the discounting has it, and is there to go on
+		// from when the lock is lifted.
+		const lockRows = ctx.locks!.store;
+		for (let i = 0; i < myCount; i++) {
+			if (lockRows[locked + i] < 0) continue;
+			for (let a = 0; a < actions; a++) actionValues[a * myCount + i] = out[i];
 		}
 	}
 	if (isTraverser && mode === Mode.Train && ctx.applyUpdates && compactNode) {
@@ -1851,10 +1921,12 @@ const EXPONENT_BITS = new Uint32Array(EXPONENT_FLOAT.buffer);
 export function storedStrategy(
 	ctx: Context,
 	node: number,
+	board: number,
 	base: number,
 	actions: number,
 	count: number,
 	strategy: Float64Array,
+	free = false,
 ): void {
 	if (ctx.tree.round[node] >= ctx.layout.compactFrom && ctx.compact!.sums) {
 		const chunk = ctx.layout.compactChunk![node];
@@ -1864,6 +1936,8 @@ export function storedStrategy(
 	} else {
 		averageStrategy(ctx.strategySum, base, actions, count, strategy, ctx.regret);
 	}
+	const locked = free ? -1 : lockAt(ctx.locks, node, board);
+	if (locked >= 0) applyLock(ctx.locks!.store, locked, actions * count, strategy);
 }
 
 /**
@@ -1936,7 +2010,12 @@ export interface Solver {
 	 */
 	handEvs(player: 0 | 1, values: Float64Array, unit?: (chips: number) => number): Float64Array;
 	exploitability(): number;
-	averageStrategyAt(node: number, board: number): { actions: number; probs: Float64Array };
+	/**
+	 * A decision's strategy on a board, in range order.
+	 *
+	 * @param free read what is stored, passing over any lock on the decision
+	 */
+	averageStrategyAt(node: number, board: number, free?: boolean): { actions: number; probs: Float64Array };
 	/**
 	 * Counterfactual values under the average strategy from any node, for
 	 * reach vectors the caller supplies. Returns a fresh copy. In chips,
@@ -2170,7 +2249,7 @@ export function makeSolver(ctx: Context): Solver {
 			refuseKept(ctx, 0, 'pairValuesAt', true);
 			return pairValues(ctx, node, board, traverser, hands, handReach, live, liveCount);
 		},
-		averageStrategyAt(node, board) {
+		averageStrategyAt(node, board, free = false) {
 			// In range order, as callers read it: hands the board blocks play
 			// uniformly, as they always have.
 			const owner = ctx.tree.player[node] as 0 | 1;
@@ -2181,7 +2260,7 @@ export function makeSolver(ctx: Context): Solver {
 			const count = lists.count[slot];
 			const base = ctx.layout.offset[node] + actions * ctx.layout.rowStart[slot];
 			const strategy = new Float64Array(actions * count);
-			storedStrategy(ctx, node, base, actions, count, strategy);
+			storedStrategy(ctx, node, board, base, actions, count, strategy, free);
 			const probs = new Float64Array(index.count * actions).fill(1 / actions);
 			for (let i = 0; i < count; i++) {
 				// A packed entry's strategy is its whole orbit's.

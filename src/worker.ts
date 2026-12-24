@@ -94,6 +94,10 @@ const ctx: Context = {
 	simd,
 	// This worker's runouts are its own, so are their blocks and the marks on them.
 	discounted: layout.shared ? new Int32Array(layout.blocks) : null,
+	// The main thread's own tables: it writes them only between traversals.
+	locks: setup.locks
+		? { node: new Int32Array(setup.locks[0]), board: new Int32Array(setup.locks[1]), store: new Float32Array(setup.locks[2]) }
+		: null,
 };
 
 // Chance sampling's state lives in shared memory; this worker's runouts own

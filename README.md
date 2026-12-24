@@ -207,7 +207,7 @@ at a subgame's root then reads below 0: the chips put in on earlier streets, giv
 share of the flop pot (after a 30 bet and call into 60, folding the turn reads −50%).
 `exploitabilityPercent` stays a percentage of the spot's own pot.
 
-Up to and including 0.5.0-beta.0 `ev` was in chips, against a baseline where each player already owns half
+Before 0.5.0 `ev` was in chips, against a baseline where each player already owns half
 the pot (folding −pot/2, the two summing to 0). That number is still there as
 `solution.evChips(player)`, and per hand as `solution.handEvsChips(player)`; the conversion is `evChips = ev / 100 × evPot − evPot / 2`.
 `Solver.valuesAt`, `pairValuesAt`, `rootValues`, the regrets and `ResolvedSubgame`'s
@@ -379,6 +379,114 @@ many threads waiting as it uses, new ones each time, so later edits do not wait 
 start: the first threaded turn edit took 56 ms and the rest 15–26. `enableThreads(n)` has them
 waiting from the start.
 `warmTolerance` and `warmAverages` are the same seeding for a `warmStart` of your own.
+
+## Node locking
+
+A lock holds a decision to a strategy you give, and the rest of the tree is solved around it:
+the best play against an opponent who never bets a flop, or who calls a river bet with a hand
+class they should fold. Give locks to `solve`, or set and lift them on a live run:
+
+```ts
+const sol = solve(spot, {
+  iterations: 300,
+  locks: [
+    { node: '(root)', strategy: [1, 0, 0] },                       // every hand checks
+    { node: 'check bet 30', strategy: { 'QQ-22': [0, 1] } },       // these call; the rest stay free
+  ],
+});
+
+const run = createRun(spot, { locks: [] });         // room for locks from the start
+run.step(200);
+const view = run.snapshot().strategyAt(node, board);
+view.probs.set([0, 1, 0], view.combos.indexOf(hand) * view.actions.length);
+run.lock({ node, board, strategy: view });          // a view changed and given back
+run.step(50);                                       // solved around it, from the regrets it had
+run.locks;                                          // what is held; each can be given back to lock
+run.unlock(node);                                   // lifted: keep stepping
+```
+
+A lock names three things:
+
+- **`node`**: the decision, by its index or by its line as `sol.path(node)` writes it
+  (`'(root)'`, `'check bet 30'`, `'check check /'`).
+- **`board`**, for a decision after a deal: the cards dealt since the spot's board (`'Th'`,
+  `'Th 2c'`), the whole board, or the stored board's index as `strategyAt` takes it. Left out,
+  the lock is for every board. A lock for one board lies over one for every board of the same
+  decision, hand by hand.
+- **`strategy`**, each mix one probability per action in the order of `strategyAt(node,
+  board).actions`: an array holds every hand to that mix; an object of range notation to mix
+  holds the hands named and leaves the others free, a later entry winning over an earlier one;
+  `combos` and `probs` as a `StrategyView` has them hold the hands listed to their rows. (An
+  object lists a number-like name such as `'99'` first wherever it is written, so one that
+  overlaps another entry is refused: write it `'99:1'`.)
+
+A locked hand plays its mix exactly, on every iteration and in everything read from the
+solution: `strategyAt`, `reachAt`, the EVs, `subgameAt` and the ranges a re-solve starts from.
+The lock is kept beside
+the storage rather than written into it, so it is exact at 16-bit and compact precision too,
+on either engine and on any number of threads, and costs the memory of the blocks it covers,
+at 32 bits a value. A locked hand gathers no regret while it is held, so a lifted lock goes on
+from the regrets the hand had before it.
+
+**Exploitability is the locked game's.** A best response cannot move a locked hand off its
+mix, so `exploitabilityPercent()` and `targetPercent` measure how far the free decisions are
+from the best play around the locks, and a locked solve reaches zero as any other does.
+`settle`, which stops on the root play, watches every decision of the first round by how often
+it is reached once one of them is locked: a root lock holds the root still, and can keep play
+away from the decision after a check, while the answer around it is still moving. `ev` is then what each player makes in that game: holding out of position's whole
+range to a check at the root moved its share of the pot from 53.5% to 49.3% on the bench
+river, 54.9 to 52.5 on the turn and 54.3 to 53.2 on the flop.
+
+**On a live run** a lock is set where the run stands, in about 0.2–0.6 ms on any street, and
+the count resumes from 10 as after `setRange` (`LockOptions.resume`). The lock reads in the
+next snapshot, before any iteration. Measured with that lock on the bench spots, solved first
+(river and turn to 0.3% of pot, flop to 0.5%), then to the same target again
+(`bench/locks/measure.ts`):
+
+| | from cold | cold with the lock | `lock`, then solved around it | `unlock`, then solved back |
+|---|---|---|---|---|
+| River | 25 it | 20 it | 0.3 ms, 15 it | 0.2 ms, 20 it |
+| Turn, 1 thread | 70 it, 0.90 s | 45 it, 0.63 s | 0.2 ms, 40 it, 0.51 s | 0.04 ms, 40 it, 0.55 s |
+| Turn, 4 threads | 70 it, 0.52 s | 45 it, 0.34 s | 0.4 ms, 40 it, 0.43 s | 0.05 ms, 40 it, 0.30 s |
+| Flop, 1 thread | 45 it, 28.1 s | 45 it, 26.7 s | 0.2 ms, 20 it, 12.8 s | 0.04 ms, 25 it, 13.9 s |
+| Flop, 4 threads | 45 it, 8.2 s | 45 it, 8.7 s | 0.2 ms, 20 it, 4.0 s | 0.04 ms, 25 it, 5.0 s |
+
+So a lock set on a solved run is solved around in about half the iterations of a new solve,
+and lifting it comes back as fast. A run keeps room for a few flop-sized locks when it is
+created with `locks`, even an empty list. Without that, or for a lock that needs more (a
+river decision locked on every board), the run becomes a new one with room, started from its
+own regrets as when it grows for a hand: a run's setup and a copy, once.
+
+Locks stay through `setRange`, on a run that grows too, and through `edit` wherever the
+decision is still there by its line with the same actions; a lock whose decision an edit
+removed or reshaped is dropped, and `run.locks` shows what is left. `run.preview(changes).locks`
+says which would stay before the edit is made, and its strategy shows a decision whose lock
+would go as what is stored under the lock. A hand a lock names that
+the player does not hold is passed over, and is locked if a change of range brings it.
+
+What a lock cannot do:
+
+- With `isomorphism` on (the default), a runout stands for its mirror images, so a lock on one
+  is a lock on them too, hands relabelled, and a lock that gives hands mirroring each other
+  different mixes is refused. Define the spot with `isomorphism: false` to tell them apart.
+- A decision whose strategy several histories share (`shareHistories`) cannot be locked: keep
+  its line (`keepLines`), or lock it where the street is solved again.
+- With `runoutBuckets`, a lock for one card holds for the cards folded onto it;
+  `trueExploitabilityPercent()` measures the real game with the lock on the card named. With
+  `streetCompression`, a lock is on the hands a board keeps, and a hand that is not kept plays
+  as its stand-in does.
+- An `analysisOnly` run has nothing to solve with and refuses locks. A `coarseStart` is solved
+  without them.
+
+**In Lite**, `solveLite(spot, { locks })` solves the blueprint around locks, `session.lock` and
+`session.unlock` set and lift them on a live `openLite` session and settle it again, and
+`lite.resolve(node, board, { locks })` (and `resolveSubgame`'s `locks`) hold decisions of a
+street solved again, named from that subgame's root. A subgame is a new game: the blueprint's
+locks shape the ranges it brings to the node, and a lock at or below the node is given again. Nodes and lines are the blueprint's own:
+its flop is yours, so a flop line reads the same, and its turn and river keep one bet size.
+Flop and turn decisions can be locked on the blueprint; most river decisions share their
+strategy between histories, and are locked in `resolve`. See
+[A range slider on Lite](#a-range-slider-on-lite-openlite).
 
 ## Re-solving from a node
 
@@ -665,6 +773,7 @@ against the exact solve at equal iterations, root loss OOP / IP in % of pot (the
 | `analysisOnly` | advanced | both, at 32 bits | `compactStorage`, `currentProfileEv` | loads a saved strategy; keeps no regrets |
 | `warmStart`, `warmCards` | advanced | both | — | see [Warm starts](#warm-starts) |
 | `oopReserve`, `ipReserve` | advanced | both | — | storage for hands `run.setRange` may add; see [Changing a range in place](#changing-a-range-in-place) |
+| `locks`, `run.lock` | advanced | both | `analysisOnly`; decisions shared by `shareHistories` | exact: decisions held to a strategy and the rest solved around them, at every precision and on threads; a lock set on a solved run is solved around in about half a new solve's iterations ([Node locking](#node-locking)) |
 | `openLite` | preset | both | — | `solveLite` kept live for a range slider: a changed range settled again in 0.52–0.68× the time of a new `solveLite` over five moves, 0.31–0.61× for a two-class move, about as exploitable; any range and every Lite option taken, with or without a reserve ([A range slider on Lite](#a-range-slider-on-lite-openlite)) |
 | `minWeight` | advanced | both | — | edits the ranges: 2–5% less storage, up to 15% less time on napkinpoker's spots |
 | `engine: 'js'` | advanced | JavaScript | — | the reference engine, about 2.4× slower; `precision: 'f64'` runs on it |
@@ -1214,10 +1323,21 @@ calls, 4–11 s each against 11–17, with the preview in 3–16 ms. They ended 
 exploitable against `solveLite`'s 2.7–3.6: lower on two of the five and 0.3–1.7 higher on three.
 Measured on that one flop only.
 
+`session.lock(lock)` and `session.unlock(node, board)` hold a decision of the blueprint to a
+strategy, or let it go, and settle the blueprint again around it
+([Node locking](#node-locking)); `session.locks` lists what is held, and locks stay through
+`setRange` and `edit`. On Ts 9s 4h, 4 threads in Node (`bench/locks/lite.ts`): in position held
+to a check behind a check settled in 26 s (240 iterations) against 31 s (320) for a new
+`solveLite` with the lock given, and moved out of position's share of the pot from 48.0% to
+50.9%, as the new solve had it (50.8); lifting it settled in 24 s against 31; and out of
+position's sets and top pairs held to a check at the root in 21 s against 33. Measured on that
+one flop only.
+
 The runout buckets are chosen by the hands stored, so they hold for every range that changes in
 place. Under the blueprint's shared river histories a reserved hand's river play is not trained
-until it has weight, so a move that adds hands has that to settle too. Each `setRange` or
-`refine` makes the `LiteSolution` before it stale: it reads the session's live storage.
+until it has weight, so a move that adds hands has that to settle too. Each `setRange`, `edit`,
+`lock`, `unlock` or `refine` makes the `LiteSolution` before it stale: it reads the session's
+live storage.
 
 A spot that starts on the turn or the river compresses too (issue #158): give the board's four or
 five cards and the ranges the players hold there. A turn is matched on its board and each river
