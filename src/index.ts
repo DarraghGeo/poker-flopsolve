@@ -1142,10 +1142,13 @@ export interface SolveOptions {
 	 * iteration and in the solution, at any storage precision, on either
 	 * engine and on threads, and costs a locked block's size in memory.
 	 *
-	 * Exploitability, and so `targetPercent` and `settle`, is then measured
-	 * in the game with the locks in it: a best response cannot move a
-	 * locked hand off its mix, so a solve of a locked game reaches zero as
-	 * any other does. A run's locks can change while it solves
+	 * Exploitability, and so `targetPercent`, is then measured in the game
+	 * with the locks in it: a best response cannot move a locked hand off
+	 * its mix, so a solve of a locked game reaches zero as any other does.
+	 * `settle`, which watches the root play, watches every decision of the
+	 * first round by how often it is reached where one of them is locked,
+	 * since a lock can hold the root still or keep play away from it. A
+	 * run's locks can change while it solves
 	 * (`SolveRun.lock`, `SolveRun.unlock`); an empty list here keeps room
 	 * for a few so the first need not rebuild the run.
 	 *
@@ -1515,9 +1518,17 @@ export interface EditPreview {
 	/**
 	 * The strategy the edited run would start from at a decision: the run's
 	 * average strategy at the decision that stands for it, each action from
-	 * the action that stands for it, an even mix where nothing does.
+	 * the action that stands for it, an even mix where nothing does. A
+	 * decision whose lock the edit keeps reads as locked, and one whose lock
+	 * it would drop as what is stored under the lock.
 	 */
 	strategyAt(node: number, board: number): StrategyView;
+	/**
+	 * The run's locks the edit would keep, in the edited tree's numbering:
+	 * those whose decision is still there by its line with the same actions.
+	 * The others it would drop.
+	 */
+	readonly locks: readonly LockedNode[];
 }
 
 /** An in-progress solve the caller drives. */
@@ -1826,11 +1837,15 @@ export function createRun(spot: Spot, options: SolveOptions = {}): SolveRun {
 				throw new Error('preview: the edited spot stores other runouts or hands than the run, which could not be read as its own; edit it instead');
 			}
 			const { match, actions } = matchTrees(tree, from.spot.tree, Infinity);
+			// The locks `edit` would carry; a decision whose lock it would drop is shown without it.
+			const locks = carryLocks(spot, from.spot, from.locks);
+			const kept = new Set(locks.map((lock) => lock.node));
 			let seeded = 0;
 			for (const node of tree.decisionNodes) if (match[node] >= 0) seeded++;
 			return {
 				spot,
 				seededNodes: seeded,
+				locks,
 				strategyAt(node, board) {
 					if (tree.kind[node] !== NodeKind.Decision) throw new Error(`Node ${node} is not a decision`);
 					const owner = tree.player[node] as 0 | 1;
@@ -1841,7 +1856,7 @@ export function createRun(spot: Spot, options: SolveOptions = {}): SolveRun {
 					const probs = new Float64Array(combos.length * count).fill(1 / count);
 					const old = match[node];
 					if (old >= 0) {
-						const source = from.solver.averageStrategyAt(old, board);
+						const source = from.solver.averageStrategyAt(old, board, !kept.has(node));
 						const actionOf = actions.get(node)!;
 						for (let i = 0; i < combos.length; i++) {
 							let total = 0;

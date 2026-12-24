@@ -147,6 +147,19 @@ describe('SolveRun.lock', () => {
 		});
 	});
 
+	it('lets a later range of a lock win over an earlier one', () => {
+		withRun(river, JS, (run) => {
+			const view = run.snapshot().strategyAt(0, 0);
+			const check = pure(view, 'check');
+			const bet = pure(view, view.actions[1]);
+			run.lock({ node: 0, strategy: { 'AA-22': check, '99:1': bet, AdAc: bet } });
+			const after = run.snapshot().strategyAt(0, 0);
+			expect(rowOf(after, combo('9s9d'))).toEqual(bet);
+			expect(rowOf(after, combo('AdAc'))).toEqual(bet);
+			expect(rowOf(after, combo('8s8d'))).toEqual(check);
+		});
+	});
+
 	it('takes a strategy view back, edited', () => {
 		withRun(river, JS, (run) => {
 			run.step(40);
@@ -212,6 +225,9 @@ describe('SolveRun.lock', () => {
 			expect(() => run.lock({ node: terminal, strategy: even })).toThrow(/decision/);
 			expect(() => run.lock({ node: 0, strategy: {} })).toThrow(/no hand/);
 			expect(() => run.lock({ node: 0, strategy: { 'not a range': even } })).toThrow(/range/);
+			// An object lists '99' before 'AA-22' however it is written, so which wins cannot be told.
+			const first = even.map((_, a) => (a === 0 ? 1 : 0));
+			expect(() => run.lock({ node: 0, strategy: { 'AA-22': even, '99': first } })).toThrow(/99:1/);
 			expect(() => run.lock({ node: 0, board: 'Th', strategy: even })).toThrow(/board/);
 			expect(run.locks).toEqual([]);
 			// Nothing was locked by the calls that threw.
@@ -382,11 +398,58 @@ describe('a lock and the rest of a run', () => {
 			const moved = run.spot.tree.decisionNodes.find((n) => after.path(n) === 'check')!;
 			for (const [, row] of rows(after, moved)) expect(row).toEqual(pure(view, 'check'));
 			expect(rowOf(after.strategyAt(0, 0), combo('AdAc'))).toEqual(pure(root, 'check'));
-			// Another bet size: neither decision has the actions its lock was for.
+			// Another bet size: neither decision has the actions its lock was for, and
+			// the preview shows them as the edit will leave them.
+			const stored = run.solver.averageStrategyAt(0, 0, true);
+			const preview = run.preview({ betSizes: [[0.5]] });
+			expect(preview.locks).toEqual([]);
+			expect(run.preview({ maxRaises: 2 }).locks.map((lock) => lock.path)).toEqual(['(root)', 'check']);
+			const aces = run.spot.players[0].combos.indexOf(combo('AdAc'));
+			expect(rowOf(preview.strategyAt(0, 0), combo('AdAc'))[0]).toBeCloseTo(stored.probs[aces * stored.actions], 6);
 			run.edit({ betSizes: [[0.5]] });
 			expect(run.locks).toEqual([]);
 			run.step(60);
 			expect(run.exploitabilityPercent()).toBeLessThan(2);
+		});
+	});
+
+	it('is held and lifted under CFR+', () => {
+		withRun(river, { ...WASM, algorithm: 'cfr+', locks: [] }, (run) => {
+			run.step(60);
+			const view = run.snapshot().strategyAt(0, 0);
+			const check = pure(view, 'check');
+			run.lock({ node: 0, strategy: check });
+			run.step(200);
+			for (const [, row] of rows(run.snapshot(), 0)) expect(row).toEqual(check);
+			expect(run.snapshot().exploitabilityPercent()).toBeLessThan(1);
+			run.unlock();
+			run.step(200);
+			expect(run.snapshot().exploitabilityPercent()).toBeLessThan(1);
+		});
+	});
+
+	it('is previewed as the edit will leave it', () => {
+		withRun(river, JS, (run) => {
+			run.step(100);
+			const before = run.snapshot().strategyAt(0, 0);
+			const hand = combo('7s7h');
+			const was = rowOf(before, hand);
+			const last = before.actions.map((_, a) => (a === before.actions.length - 1 ? 1 : 0));
+			expect(was[was.length - 1]).toBeLessThan(0.9);
+			run.lock({ node: 0, strategy: last });
+			// The root keeps its line and actions under more raises: its lock stays, and shows.
+			const same = run.preview({ maxRaises: 3 });
+			expect(same.locks).toHaveLength(1);
+			expect(rowOf(same.strategyAt(0, 0), hand)).toEqual(last);
+			// Under another bet size it goes, and the preview shows the play stored under it.
+			const reshaped = run.preview({ betSizes: [[0.33, 0.5]] });
+			expect(reshaped.locks).toEqual([]);
+			const shown = rowOf(reshaped.strategyAt(0, 0), hand);
+			run.edit({ betSizes: [[0.33, 0.5]] });
+			expect(run.locks).toEqual([]);
+			const started = rowOf(run.snapshot().strategyAt(0, 0), hand);
+			shown.forEach((p, a) => expect(p).toBeCloseTo(started[a], 6));
+			expect(shown[0]).toBeCloseTo(was[0], 6);
 		});
 	});
 
@@ -478,6 +541,18 @@ describe('locks given to solve', () => {
 		expect(stopped.stoppedAt).toBe('target');
 	});
 
+	it('do not let the settle stop end the solve while the play around a root lock is moving', () => {
+		const settle = { every: 20 };
+		const free = solve(defineSpot(turn), { ...WASM, iterations: 2000, settle });
+		const bet = pure(free.strategyAt(0, 0), free.strategyAt(0, 0).actions[1]);
+		// The root cannot move and in position's decision after a check is never reached:
+		// the decisions play does go to are the ones watched.
+		const locked = solve(defineSpot(turn), { ...WASM, iterations: 2000, settle, locks: [{ node: 0, strategy: bet }] });
+		expect(locked.stoppedAt).toBe('settled');
+		expect(locked.iterations).toBeGreaterThanOrEqual(100);
+		expect(locked.exploitabilityPercent()).toBeLessThan(Math.max(0.1, 2 * free.exploitabilityPercent()));
+	});
+
 	it('hold in a subgame solved again', () => {
 		const spot = defineSpot(turn);
 		const solved = solve(spot, { ...WASM, iterations: 80 });
@@ -546,6 +621,27 @@ describe('locks in Lite', () => {
 			const moved = session.setRange(1, 'JJ,TT,99,AJs,KJs,QJs');
 			expect(session.locks).toHaveLength(1);
 			for (const [, row] of rows(moved.solution, 0)) expect(row).toEqual(bet);
+		} finally {
+			session.close();
+		}
+	});
+
+	it('keep to their decisions when a compressed session moves after an edit', () => {
+		const session = openLite(liteFlop, { ...ONE, compressRanges: { tolerance: 0.05 } });
+		try {
+			session.edit({ betSizes: [[0.33, 0.66], [0.5, 1], [0.5, 1]] });
+			const { solution } = session.current;
+			const facing = solution.spot.tree.decisionNodes.find((n) => solution.path(n).startsWith('check bet') && solution.path(n).split(' ').length === 3)!;
+			const line = solution.path(facing);
+			const fold = pure(solution.strategyAt(facing, 0), 'fold');
+			session.lock({ node: facing, strategy: fold });
+			const moved = session.setRange(1, 'JJ,TT,99,AJs,KJs,QJs');
+			// Whatever tree the new run has, the lock is on its line or gone, never on another decision.
+			for (const lock of session.locks) {
+				expect(lock.path).toBe(line);
+				expect(moved.solution.path(lock.node)).toBe(line);
+				for (const [, row] of rows(moved.solution, lock.node)) expect(row).toEqual(fold);
+			}
 		} finally {
 			session.close();
 		}

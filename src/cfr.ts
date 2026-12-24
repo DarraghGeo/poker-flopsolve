@@ -1926,6 +1926,7 @@ export function storedStrategy(
 	actions: number,
 	count: number,
 	strategy: Float64Array,
+	free = false,
 ): void {
 	if (ctx.tree.round[node] >= ctx.layout.compactFrom && ctx.compact!.sums) {
 		const chunk = ctx.layout.compactChunk![node];
@@ -1935,7 +1936,7 @@ export function storedStrategy(
 	} else {
 		averageStrategy(ctx.strategySum, base, actions, count, strategy, ctx.regret);
 	}
-	const locked = lockAt(ctx.locks, node, board);
+	const locked = free ? -1 : lockAt(ctx.locks, node, board);
 	if (locked >= 0) applyLock(ctx.locks!.store, locked, actions * count, strategy);
 }
 
@@ -2009,7 +2010,12 @@ export interface Solver {
 	 */
 	handEvs(player: 0 | 1, values: Float64Array, unit?: (chips: number) => number): Float64Array;
 	exploitability(): number;
-	averageStrategyAt(node: number, board: number): { actions: number; probs: Float64Array };
+	/**
+	 * A decision's strategy on a board, in range order.
+	 *
+	 * @param free read what is stored, passing over any lock on the decision
+	 */
+	averageStrategyAt(node: number, board: number, free?: boolean): { actions: number; probs: Float64Array };
 	/**
 	 * Counterfactual values under the average strategy from any node, for
 	 * reach vectors the caller supplies. Returns a fresh copy. In chips,
@@ -2243,7 +2249,7 @@ export function makeSolver(ctx: Context): Solver {
 			refuseKept(ctx, 0, 'pairValuesAt', true);
 			return pairValues(ctx, node, board, traverser, hands, handReach, live, liveCount);
 		},
-		averageStrategyAt(node, board) {
+		averageStrategyAt(node, board, free = false) {
 			// In range order, as callers read it: hands the board blocks play
 			// uniformly, as they always have.
 			const owner = ctx.tree.player[node] as 0 | 1;
@@ -2254,7 +2260,7 @@ export function makeSolver(ctx: Context): Solver {
 			const count = lists.count[slot];
 			const base = ctx.layout.offset[node] + actions * ctx.layout.rowStart[slot];
 			const strategy = new Float64Array(actions * count);
-			storedStrategy(ctx, node, board, base, actions, count, strategy);
+			storedStrategy(ctx, node, board, base, actions, count, strategy, free);
 			const probs = new Float64Array(index.count * actions).fill(1 / actions);
 			for (let i = 0; i < count; i++) {
 				// A packed entry's strategy is its whole orbit's.

@@ -27,7 +27,9 @@ import { actionLabel, NodeKind } from './tree.ts';
  * - an array: that mix for every hand;
  * - an object of range notation to mix (`{ 'AA,KK': [0, 1], AhKh: [1, 0] }`):
  *   the hands named play their mix, a later entry winning over an earlier
- *   one, and every other hand stays free;
+ *   one, and every other hand stays free. A number-like name (`'99'`) that
+ *   overlaps another entry with another mix is refused, since an object
+ *   lists it first wherever it is written: write it `'99:1'`;
  * - `combos` and `probs` as a `StrategyView` has them, row-major: the hands
  *   listed play their rows and every other hand stays free. A view read
  *   from the run and changed is the usual source.
@@ -72,6 +74,9 @@ export interface LockSite {
 	/** The suit symmetries the spot folds runouts by, as combination maps. */
 	readonly symmetries: readonly Uint16Array[];
 }
+
+/** A property name JavaScript takes for an array index, and lists before every other name. */
+const NUMBER_LIKE = /^(0|[1-9]\d*)$/;
 
 /** How far a mix's total may be from 1 and still be taken, then scaled to it. */
 const SUM_TOLERANCE = 1e-3;
@@ -233,12 +238,28 @@ export function holdLock(site: LockSite, lock: NodeLock): LockedNode {
 	} else if (given !== null && typeof given === 'object') {
 		const rowOf = new Int32Array(COMBOS).fill(-1);
 		const mixes: Float64Array[] = [];
+		const ranges: string[] = [];
 		for (const [range, mix] of Object.entries(given as Record<string, readonly number[]>)) {
 			if (!Array.isArray(mix) && !ArrayBuffer.isView(mix)) throw new Error(`${what}: "${range}" has no mix; give one probability per action`);
 			if (mix.length !== actions) throw new Error(`${what}: "${range}" has ${mix.length} probabilities for ${actions} actions (${actionNames(tree, chipScale, node).join(', ')})`);
 			const weights = parseRange(range);
 			mixes.push(checkedMix(mix, 0, actions, `${what}, "${range}"`));
-			for (let combo = 0; combo < COMBOS; combo++) if (weights[combo] > 0) rowOf[combo] = mixes.length - 1;
+			ranges.push(range);
+			for (let combo = 0; combo < COMBOS; combo++) {
+				if (!(weights[combo] > 0)) continue;
+				const earlier = rowOf[combo];
+				// An object lists a number-like key ("99") before the others however it
+				// was written, so where one overlaps another range the order written,
+				// which says who wins, is not the order read.
+				if (earlier >= 0 && (NUMBER_LIKE.test(range) || NUMBER_LIKE.test(ranges[earlier])) && mixes[earlier].some((p, a) => p !== mixes[mixes.length - 1][a])) {
+					const numeric = NUMBER_LIKE.test(range) ? range : ranges[earlier];
+					throw new Error(
+						`${what}: "${range}" and "${ranges[earlier]}" both name ${formatCards([COMBO_CARDS[combo * 2], COMBO_CARDS[combo * 2 + 1]])}, and an object lists ` +
+							`a number-like key such as "${numeric}" first wherever it is written, so the later entry cannot be told; write it "${numeric}:1", or leave it out of the other range`,
+					);
+				}
+				rowOf[combo] = mixes.length - 1;
+			}
 		}
 		const combos: number[] = [];
 		for (let combo = 0; combo < COMBOS; combo++) if (rowOf[combo] >= 0) combos.push(combo);

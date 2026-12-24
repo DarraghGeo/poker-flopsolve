@@ -21,6 +21,18 @@
 import type { Solution, StrategyView } from './index.ts';
 import { ActionKind, NodeKind } from './tree.ts';
 
+/**
+ * Node locks and the root play. A lock on a decision of the first round can
+ * hold the root play still, or leave it unreached (in position's decision
+ * after a check, under a lock that never checks), while everything around the
+ * lock is still being solved. So where the solve holds a lock on any
+ * first-round decision, every decision of that round is watched, each hand
+ * weighted by how often it gets there and each decision's movement counted
+ * as a share of its player's whole range: a decision the locks keep play
+ * away from then counts for nothing, and the ones play goes to count as the
+ * root does.
+ */
+
 /** See `SolveOptions.settle`. */
 export interface SettleOptions {
 	/** Iterations between checks. Default 20. */
@@ -43,12 +55,41 @@ export interface RootPlay {
 	readonly views: readonly StrategyView[];
 	/** Range weight per combination of each view's player, indexed like `COMBO_CARDS`. */
 	readonly weights: readonly Float64Array[];
+	/**
+	 * Under a first-round lock: the mass each decision's movement is a share
+	 * of, its player's whole range. Unset, the weights' own total.
+	 */
+	readonly masses?: readonly number[];
 }
 
-/** The decisions that make up the root play of a solved spot. */
+/** Whether the solve holds a lock on a decision of the first betting round. */
+function lockedFirstRound(solution: Solution): boolean {
+	const locks = solution.solver.ctx.locks;
+	if (!locks) return false;
+	const { tree } = solution.spot;
+	for (const node of tree.decisionNodes) if (tree.round[node] === 0 && locks.node[node] >= 0) return true;
+	return false;
+}
+
+/**
+ * The decisions that make up the root play of a solved spot: the root and in
+ * position's decision after a check; under a lock on a first-round decision,
+ * every decision of that round.
+ */
 export function rootPlayNodes(solution: Solution): number[] {
 	const { tree } = solution.spot;
 	if (tree.kind[0] !== NodeKind.Decision) return [];
+	if (lockedFirstRound(solution)) {
+		// Every decision before the first deal, the root first.
+		const all = [0];
+		for (let at = 0; at < all.length; at++) {
+			for (let e = 0; e < tree.numEdges[all[at]]; e++) {
+				const child = tree.edgeChild[tree.firstEdge[all[at]] + e];
+				if (tree.kind[child] === NodeKind.Decision) all.push(child);
+			}
+		}
+		return all;
+	}
 	const nodes = [0];
 	for (let e = 0; e < tree.numEdges[0]; e++) {
 		const edge = tree.firstEdge[0] + e;
@@ -65,6 +106,15 @@ export function rootPlayNodes(solution: Solution): number[] {
  */
 export function rootPlay(solution: Solution): RootPlay {
 	const views = rootPlayNodes(solution).map((node) => solution.strategyAt(node, 0));
+	if (lockedFirstRound(solution)) {
+		const total = (player: 0 | 1): number => solution.spot.players[player].weights.reduce((sum, w) => sum + w, 0);
+		const totals = [total(0), total(1)];
+		return {
+			views,
+			weights: views.map((view) => solution.reachAt(view.node, 0, view.player)),
+			masses: views.map((view) => totals[view.player]),
+		};
+	}
 	return { views, weights: views.map((view) => solution.spot.players[view.player].weights) };
 }
 
@@ -95,7 +145,8 @@ export function rootPlayMovement(before: RootPlay, after: RootPlay): number {
 			moved += (w * tv) / 2;
 			mass += w;
 		}
-		if (mass > 0) worst = Math.max(worst, moved / mass);
+		const share = after.masses ? after.masses[d] : mass;
+		if (share > 0) worst = Math.max(worst, moved / share);
 	}
 	return worst;
 }

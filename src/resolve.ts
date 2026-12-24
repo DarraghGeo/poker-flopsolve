@@ -60,6 +60,9 @@ export interface ResolveOptions {
 	 * Node locks in the subgame (`SolveOptions.locks`): decisions of it held
 	 * to a strategy, which it is solved around. Nodes and lines are the
 	 * subgame's own, from its root: its first decision is node 0, `'(root)'`.
+	 * The blueprint's own locks shape the ranges it brings to the node and
+	 * stop there: the subgame is a new game, whose decisions are free unless
+	 * locked here, so a blueprint lock at or below the node is given again.
 	 */
 	readonly locks?: SolveOptions['locks'];
 }

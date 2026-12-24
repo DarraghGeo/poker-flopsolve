@@ -21,6 +21,7 @@ import { activeCombos, parseRange } from './range.ts';
 import type { EditPreview, ShareHistories, Solution, SolveOptions, SolveRun, SpotConfig, SpotEdit, StreetCompression, SubgameBetting } from './index.ts';
 import { createRun, defineSpot, runToStop, solve } from './index.ts';
 import type { LockedNode, NodeLock } from './locks.ts';
+import { carryLocks } from './locks.ts';
 import type { PresetChanges, SettingChange } from './presets.ts';
 import { presetChanges, samplingNote } from './presets.ts';
 import type { ResolvedSubgame, ResolveOptions } from './resolve.ts';
@@ -688,7 +689,8 @@ export function openLite(config: SpotConfig, options: OpenLiteOptions = {}): Lit
 				old.close();
 				let replacement: SolveRun;
 				try {
-					replacement = createRun(spot, { ...preset.options, locks: old.locks, warmStart: old, warmIteration: count });
+					// Its locks by their lines: the new run's tree numbers its own nodes.
+					replacement = createRun(spot, { ...preset.options, locks: carryLocks(spot, old.spot, old.locks), warmStart: old, warmIteration: count });
 				} catch (error) {
 					// Back on the ranges it had: the same spot, so the average comes
 					// too. If that fails as well the session keeps its closed run,
